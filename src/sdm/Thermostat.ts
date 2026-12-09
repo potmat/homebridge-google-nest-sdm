@@ -23,11 +23,11 @@ export class Thermostat extends Device {
     onHumidityChanged: ((humidity: number) => void) | undefined;
 
     event(event: Events.ResourceTraitEvent) {
-        super.event(event);
-        _.forEach(event.resourceUpdate.traits, (value, key) => {
+        // Only current values are passed on to HomeKit; out-of-date ones are dropped.
+        _.forEach(this.applyTraitUpdates(event), (value, key) => {
             switch (key) {
                 case Traits.Constants.ThermostatTemperatureSetpoint:
-                    const setpoint = <Traits.ThermostatTemperatureSetpoint>event.resourceUpdate.traits[Traits.Constants.ThermostatTemperatureSetpoint];
+                    const setpoint = value as Traits.ThermostatTemperatureSetpoint;
 
                     if (!setpoint.coolCelsius && !setpoint.heatCelsius)
                         return;

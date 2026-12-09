@@ -10,6 +10,12 @@ export abstract class Device {
     protected lastRefresh: number;
     protected displayName: string|null|undefined;
     protected log: Logger;
+    // Allowance for the bridge's clock running ahead of Google's when comparing event timestamps.
+    private static readonly EVENT_CLOCK_SKEW_MS = 60 * 1000;
+    // When the traits were last fetched whole from Google, by our clock.
+    private stateFetchedAt: number;
+    // Google's timestamp of the event each trait was last updated from.
+    private readonly traitUpdatedAt: {[trait: string]: number} = {};
     constructor(smartdevicemanagement: google.smartdevicemanagement_v1.Smartdevicemanagement,
                 device: google.smartdevicemanagement_v1.Schema$GoogleHomeEnterpriseSdmV1Device,
                 log: Logger) {
@@ -19,17 +25,45 @@ export abstract class Device {
         const parent = <google.smartdevicemanagement_v1.Schema$GoogleHomeEnterpriseSdmV1ParentRelation|undefined>_.find(device.parentRelations, relation => relation.displayName);
         this.displayName = parent?.displayName;
         this.log = log;
+        this.stateFetchedAt = Date.now();
     }
 
     event(event: Events.Event): void {
-        if ((event as any).resourceUpdate && (event as any).resourceUpdate.traits) {
-            const traitEvent = event as Events.ResourceTraitEvent;
-            _.forEach(traitEvent.resourceUpdate.traits, (value, key) => {
-                if (this.device.traits && this.device.traits[key])
-                    this.device.traits[key] = value;
-            })
-        }
+        this.applyTraitUpdates(event);
     };
+
+    /**
+     * Stores the trait values an event carries and returns the ones that are current. Pub/Sub
+     * redelivers events late and out of order: after a bridge was down for five days, it replayed
+     * that whole backlog on reconnect, and storing it set thermostats back to days-old setpoints.
+     * So a value is skipped when it is older than the last full fetch of the device, which already
+     * reflects it, or older than the value already stored for that trait.
+     */
+    protected applyTraitUpdates(event: Events.Event): {[trait: string]: unknown} {
+        const traits = (event as Events.ResourceTraitEvent).resourceUpdate?.traits;
+        const current: {[trait: string]: unknown} = {};
+        if (!traits)
+            return current;
+
+        // An unparseable timestamp can't be ordered, so it is applied as before.
+        const at = new Date(event.timestamp).getTime();
+        const skipped: string[] = [];
+        _.forEach(traits, (value, key) => {
+            if (!Number.isNaN(at)) {
+                if (at < this.stateFetchedAt - Device.EVENT_CLOCK_SKEW_MS || at < (this.traitUpdatedAt[key] ?? -Infinity)) {
+                    skipped.push(key);
+                    return;
+                }
+                this.traitUpdatedAt[key] = at;
+            }
+            if (this.device.traits && this.device.traits[key])
+                this.device.traits[key] = value;
+            current[key] = value;
+        });
+        if (skipped.length)
+            this.log.debug(`Ignoring out-of-date ${skipped.join(', ')} from an event at ${event.timestamp}.`, this.getDisplayName());
+        return current;
+    }
 
     abstract getDisplayName() : string;
 
@@ -43,6 +77,7 @@ export abstract class Device {
             this.log.debug(`Request for device info for ${this.getDisplayName()} had value ${JSON.stringify(response.data)}`);
             this.device = response.data;
             this.lastRefresh = Date.now();
+            this.stateFetchedAt = this.lastRefresh;
         } catch (error: any) {
             if (isRateLimited(error)) {
                 this.log.error(`Google rate-limited the GetDevice API (HTTP 429). Device state is refreshed periodically; the cached state is used until this clears — usually within a minute.`, this.getDisplayName());
