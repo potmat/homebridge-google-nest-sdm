@@ -8,6 +8,9 @@ export abstract class Device {
     protected smartdevicemanagement: google.smartdevicemanagement_v1.Smartdevicemanagement;
     protected device: google.smartdevicemanagement_v1.Schema$GoogleHomeEnterpriseSdmV1Device;
     protected lastRefresh: number;
+    private refreshing: Promise<void> | undefined;
+    private static readonly REFRESH_INTERVAL_MS = 24 * 60 * 60 * 1000;
+    private static readonly REFRESH_RETRY_MS = 5 * 60 * 1000;
     protected displayName: string|null|undefined;
     protected log: Logger;
     constructor(smartdevicemanagement: google.smartdevicemanagement_v1.Smartdevicemanagement,
@@ -44,6 +47,9 @@ export abstract class Device {
             this.device = response.data;
             this.lastRefresh = Date.now();
         } catch (error: any) {
+            // Try again in a few minutes rather than on the very next read, which would hit an API
+            // that is already refusing (often with a 429) once for every characteristic HomeKit reads.
+            this.lastRefresh = Date.now() - Device.REFRESH_INTERVAL_MS + Device.REFRESH_RETRY_MS;
             if (isRateLimited(error)) {
                 this.log.error(`Google rate-limited the GetDevice API (HTTP 429). Device state is refreshed periodically; the cached state is used until this clears — usually within a minute.`, this.getDisplayName());
             } else {
@@ -54,11 +60,13 @@ export abstract class Device {
 
     async getTrait<T>(name: string): Promise<T | null> {
         const howLongAgo: number = Date.now() - this.lastRefresh;
-        //Events will update traits as necessary
-        //no need to refresh more than once per day
-        if (howLongAgo > 1000 * 60 * 60 * 24) {
-            await this.refresh();
+        // Events keep the traits current, so a full refresh is only a once-a-day safety net. It runs
+        // in the background: the cached traits are answered at once, because HomeKit reads arrive in
+        // bursts and each one waiting on Google made them slow. One refresh is shared by every read
+        // that finds it due; before, each read started its own and the burst drew 429s.
+        if (howLongAgo > Device.REFRESH_INTERVAL_MS && !this.refreshing) {
             this.log.debug(`Last refresh for ${this.getDisplayName()} was ${howLongAgo/1000}s, refreshing.`)
+            this.refreshing = this.refresh().finally(() => this.refreshing = undefined);
         }
 
         const value = this.device?.traits ? this.device?.traits[name] : null;
