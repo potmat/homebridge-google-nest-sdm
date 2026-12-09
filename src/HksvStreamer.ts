@@ -111,9 +111,23 @@ export default class HksvStreamer {
     destroy() {
         this.log.debug('HksvStreamer destroy command received, ending process.');
 
-        this.childProcess?.kill();
+        const child = this.childProcess;
+        child?.kill();
+        // SIGTERM alone can leave ffmpeg running for hours, holding its memory and the socket
+        // below (#150), so kill it if it hasn't exited shortly after.
+        if (child) {
+            setTimeout(() => {
+                if (child.exitCode === null && child.signalCode === null) {
+                    this.log.warn('HksvStreamer: ffmpeg did not exit after SIGTERM, sending SIGKILL.');
+                    child.kill('SIGKILL');
+                }
+            }, 3000).unref();
+        }
         this.childProcess = undefined;
         this.destroyed = true;
+        // The recording is over, so stop reading from ffmpeg. An ffmpeg blocked writing to this
+        // socket then fails the write instead of waiting for a reader that never comes.
+        this.socket?.destroy();
         // Close the listening server if a client never connected (otherwise the socket leaks for the
         // life of the process), and resolve connectPromise so a generator still awaiting a connection
         // that will now never come unblocks (it then throws the "Unexpected state!" guard below).
